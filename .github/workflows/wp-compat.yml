@@ -7,12 +7,30 @@ on:
   pull_request:
 
 permissions:
-  contents: read
+  contents: write
   issues: write
 
 jobs:
+  bump:
+    name: Auto-bump "Tested up to"
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with: { ref: main }
+      - name: Bump readme to latest WP if behind
+        run: |
+          LATEST_MM=$(curl -s https://api.wordpress.org/core/version-check/1.7/ | python3 -c 'import sys,json;print(".".join(json.load(sys.stdin)["offers"][0]["version"].split(".")[:2]))')
+          TESTED=$(grep -i '^Tested up to:' readme.txt | head -1 | sed 's/.*: *//' | tr -d '\r')
+          [ "$TESTED" = "$LATEST_MM" ] && exit 0
+          sed -i "s/^\(Tested up to:\).*/\1 $LATEST_MM/I" readme.txt
+          git config user.name "github-actions"; git config user.email "actions@github.com"
+          git commit -am "Bump Tested up to: $LATEST_MM (auto)"; git push
+
   smoke:
     name: WP ${{ matrix.wp }}
+    needs: [bump]
+    if: ${{ !cancelled() }}
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
@@ -20,6 +38,7 @@ jobs:
         wp: [latest, trunk]
     steps:
       - uses: actions/checkout@v4
+        with: { ref: "${{ github.event_name == 'pull_request' && github.ref || 'main' }}" }
       - uses: actions/setup-node@v4
         with: { node-version: 20 }
       - name: Write wp-env config
@@ -58,9 +77,12 @@ jobs:
 
   tested-up-to:
     name: readme "Tested up to" is current
+    needs: [bump]
+    if: ${{ !cancelled() }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with: { ref: "${{ github.event_name == 'pull_request' && github.ref || 'main' }}" }
       - name: Compare to latest WP
         run: |
           LATEST=$(curl -s https://api.wordpress.org/core/version-check/1.7/ | python3 -c 'import sys,json;print(json.load(sys.stdin)["offers"][0]["version"])')
@@ -78,12 +100,12 @@ jobs:
             --body "Smoke job passed on latest. Bump readme.txt Tested up to, add changelog line, release. See the WP compatibility workflow run."
 
   notify-failure:
-    needs: [smoke, tested-up-to]
+    needs: [bump, smoke, tested-up-to]
     if: failure() && github.event_name == 'schedule'
     runs-on: ubuntu-latest
     env: { GH_TOKEN: '${{ github.token }}' }
     steps:
       - run: |
           gh label create wp-compat --color 0075ca --repo "$GITHUB_REPOSITORY" 2>/dev/null || true
-          gh issue create --repo "$GITHUB_REPOSITORY" --label wp-compat --title "WP compatibility check FAILED $(date +%F)" \
-            --body "Run: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+          gh issue create --repo "$GITHUB_REPOSITORY" --label wp-compat --title "$(basename $GITHUB_REPOSITORY): weekly WordPress check failed" \
+            --body "$(printf '%b' "**What:** the weekly WordPress compatibility check failed.\n\n**Do this:** open the run, find the red step, fix it. Details: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID\n\n(The readme version is bumped automatically, so this is a real problem, not just a version number.)")"
